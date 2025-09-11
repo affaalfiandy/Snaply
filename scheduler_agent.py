@@ -526,7 +526,11 @@ class SchedulingAgent:
     def _dt_to_string(dt: Optional[datetime]) -> Optional[str]:
         if dt is None:
             return None
+        if isinstance(dt, str):
+            # sudah string, langsung balikin
+            return dt
         return dt.strftime("%Y-%m-%d %H:%M:%S")
+
 
     def _row_to_dict(self, row_map) -> Dict[str, Any]:
         d = dict(row_map)

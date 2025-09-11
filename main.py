@@ -7,6 +7,7 @@ from report_generator import ReportGeneratorAgent
 import re
 import json
 from scheduler_agent import SchedulingAgent
+from job_history_agent import JobHistoryAgent
 
 load_dotenv()
 logger = logging.getLogger(__name__)
@@ -198,6 +199,7 @@ class SmartRouter:
         self.sql_agent = build_sql_agent_graph_dynamic(db_specs)
         self.report_agent = ReportGeneratorAgent(self.sql_agent)
         self.scheduler_agent = SchedulingAgent()
+        self.job_history_agent = JobHistoryAgent()
         
     def _looks_like_scheduler(self, text: str) -> bool:
         """
@@ -219,29 +221,43 @@ class SmartRouter:
 
         # Router prompt now includes SCHEDULER_AGENT
         routing_prompt = f"""
-        You are a smart router that determines which AI agent should handle a user query.
+            You are a smart router that determines which AI agent should handle a user query.
 
-        Available agents:
-        1) SQL_AGENT: For direct database queries, data analysis, creating charts/visualizations, specific data points.
-        2) REPORT_AGENT: For generating comprehensive PDF reports, business reports, executive summaries, multi-section documents.
-        3) SCHEDULER_AGENT: For creating/listing/deleting scheduled tasks. Trigger words include "schedule", "jadwalkan", "remind",
-           "list tasks", "hapus task", "delete task", "tampilkan task", "lihat task".
+            Available agents:
+            1) SQL_AGENT: For direct database queries, data analysis, creating charts/visualizations, specific data points from weather/sales/disaster databases.
+            
+            2) REPORT_AGENT: For generating comprehensive PDF reports, business reports, executive summaries, multi-section documents with charts and analysis.
+            
+            3) SCHEDULER_AGENT: For creating/listing/deleting scheduled tasks, reminders, cron jobs. Keywords: "schedule", "jadwalkan", "remind", "task", "tugas".
+            
+            4) JOB_HISTORY: For queries about background job execution, task logs, run history, job status, errors, performance metrics. Keywords: "history", "log", "run", "execution", "job", "task history", "error", "failed", "success", "when did", "how long", "status", "background", "riwayat", "histori", "gagal", "berhasil", "kapan jalan", "berapa lama".
 
-        Available databases:
-        - weather: Climate and environmental data (temperature, precipitation, air quality)
-        - sales: Retail sales and e-commerce data (USA sales in USD, Amazon data in INR)
-        - disaster: US tornado events and disaster data
+            Available databases:
+            - weather: Climate and environmental data (temperature, precipitation, air quality)
+            - sales: Retail sales and e-commerce data (USA sales in USD, Amazon data in INR)  
+            - disaster: US tornado events and disaster data
 
-        User Query: "{user_query}"
+            User Query: "{user_query}"
 
-        Routing rules (priority):
-        - If the user wants to schedule something, manage tasks (list/delete), or mentions schedule/reminder/jadwal -> SCHEDULER_AGENT
-        - If the user wants a comprehensive "report"/"laporan" (PDF, multi-section) -> REPORT_AGENT
-        - If the user wants specific data or charts directly -> SQL_AGENT
-        - If unclear, default to SQL_AGENT
+            Routing Priority Rules:
+            1. If asking about job/task execution history, logs, status, errors, runtime, "when did X run", "why did X fail" -> JOB_HISTORY
+            2. If wanting to schedule/create/list/delete tasks or reminders -> SCHEDULER_AGENT
+            3. If requesting comprehensive reports/documents (PDF, multi-section analysis) -> REPORT_AGENT
+            4. If querying specific data points, charts, or analysis from databases -> SQL_AGENT
+            5. If unclear, default to SQL_AGENT
 
-        Respond with ONLY one of: SQL_AGENT, REPORT_AGENT, SCHEDULER_AGENT
-        """
+            Examples:
+            - "Show me job history" -> JOB_HISTORY
+            - "Why did my report generation fail?" -> JOB_HISTORY  
+            - "When was the last successful run?" -> JOB_HISTORY
+            - "List all failed tasks" -> JOB_HISTORY
+            - "Schedule a daily report" -> SCHEDULER_AGENT
+            - "Create sales report" -> REPORT_AGENT
+            - "Show me sales data" -> SQL_AGENT
+
+            Respond with ONLY one of: SQL_AGENT, REPORT_AGENT, SCHEDULER_AGENT, JOB_HISTORY
+            """
+
 
         agent_choice = "SQL_AGENT"
         try:
@@ -251,7 +267,7 @@ class SmartRouter:
             logger.warning(f"Router LLM failed: {e}. Falling back to heuristics.")
 
         # Validate + heuristic fallback
-        valid = {"SQL_AGENT", "REPORT_AGENT", "SCHEDULER_AGENT"}
+        valid = {"SQL_AGENT", "REPORT_AGENT", "SCHEDULER_AGENT", "JOB_HISTORY"}
         if agent_choice not in valid:
             if self._looks_like_scheduler(user_query):
                 agent_choice = "SCHEDULER_AGENT"
@@ -274,7 +290,20 @@ class SmartRouter:
                 result = self.scheduler_agent.handle_user_message(user_query)
                 # Kembalikan JSON string supaya mudah dirender di UI chat
                 return json.dumps(result, ensure_ascii=False, indent=2)
-
+            
+            elif agent_choice == "JOB_HISTORY":
+                # Panggil JobHistoryAgent → lakukan vector search
+                results = self.job_history_agent.search(user_query, k=5)
+                if not results:
+                    return "Tidak ada run yang relevan."
+                lines = []
+                for r in results:
+                    lines.append(
+                        f"- [{r['status'].upper()}] {r['task_name']} "
+                        f"({r['started_at']} → {r['finished_at']}, "
+                        f"{round(r['duration_s'] or 0, 2)}s)"
+                    )
+                return "Berikut run yang paling relevan:\n" + "\n".join(lines)
             # Default: SQL agent
             return self.sql_agent.query(user_query)
 

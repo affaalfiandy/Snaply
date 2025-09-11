@@ -3,6 +3,7 @@ import json, time, re, logging
 from typing import Dict, Any, Generator
 from datetime import datetime
 from streamlit.components.v1 import html as st_html
+import atexit
 
 from sql_agent import build_sql_agent_graph_dynamic, DBSpec, TableMeta
 from main import db_specs, SmartRouter
@@ -10,6 +11,14 @@ import base64, os
 import pandas as pd
 from typing import Optional
 
+# Import background services
+from background_worker import (
+    initialize_background_services, 
+    cleanup_background_services,
+    save_chat_message,
+    load_chat_history,
+    get_client_ip
+)
 
 # ---------- Basic setup ----------
 st.set_page_config(page_title="Multi‑DB SQL Agent", page_icon="🤖", layout="wide")
@@ -79,6 +88,44 @@ st.markdown("""
     font-size: 10px;
     font-weight: bold;
   }
+  
+  /* Background worker status */
+  .status-bar {
+    position: fixed;
+    top: 0;
+    right: 0;
+    background: rgba(15, 23, 42, 0.9);
+    color: white;
+    padding: 4px 12px;
+    font-size: 11px;
+    z-index: 1000;
+    border-radius: 0 0 0 8px;
+    display: flex;
+    align-items: center;
+    gap: 6px;
+  }
+  
+  .status-dot {
+    width: 6px;
+    height: 6px;
+    border-radius: 50%;
+  }
+  
+  .status-active { background: #22c55e; animation: pulse 2s infinite; }
+  .status-inactive { background: #ef4444; }
+  .status-warning { background: #f59e0b; }
+  
+  /* Chat history indicator */
+  .history-loaded {
+    background: #f0fdf4;
+    border: 1px solid #bbf7d0;
+    color: #15803d;
+    padding: 6px 12px;
+    border-radius: 6px;
+    font-size: 12px;
+    margin-bottom: 12px;
+    text-align: center;
+  }
 </style>
 """, unsafe_allow_html=True)
 
@@ -102,8 +149,9 @@ def generate_welcome_message() -> str:
         <div class="welc-list">
           <div class="welc-item">📊 Query and join data from multiple databases automatically</div>
           <div class="welc-item">📈 Create interactive visualizations (charts, graphs)</div>
-          <div class="welc-item">🔍 Analyze datasets using natural language</div>
+          <div class="welc-item">📄 Analyze datasets using natural language</div>
           <div class="welc-item">💡 Provide insights based on your data</div>
+          <div class="welc-item">⏰ Schedule automated reports and tasks</div>
         </div>
 
         <b>🗄️ Available Databases:</b>
@@ -111,7 +159,7 @@ def generate_welcome_message() -> str:
           <b>🌦️ Weather DB:</b> Historical weather observations and air quality data for environmental analysis and climate research.  
           Tables: <i>weather_data</i> (temperature, precipitation), <i>pollution_data</i> (ozone, CO, SO₂, NO₂ levels).<br><br>
           
-          <b>🛍️ Sales DB:</b> Retail sales transactions and Amazon product data for business intelligence and e-commerce analysis.  
+          <b>🛒 Sales DB:</b> Retail sales transactions and Amazon product data for business intelligence and e-commerce analysis.  
           Tables: <i>usa_sales</i> (orders, customers, revenue), <i>amazon</i> (product pricing, ratings, reviews).<br><br>
           
           <b>🌪️ Disaster DB:</b> Historical US tornado events with damage assessments, casualties, and geographic paths for disaster research.  
@@ -120,10 +168,14 @@ def generate_welcome_message() -> str:
 
         <b>💬 Example questions you can ask:</b>
         <div class="welc-list">
-          <!-- Sales examples -->
+          <!-- Data queries -->
           <div class="welc-item">"create chart for visualize data total sales per day in 2015"</div>
           <div class="welc-item">"Generate comprehensive sales performance report for April 2015 including charts and key insights"</div>
           <div class="welc-item">"create report for daily sales in april 2015 and send to (youremail@email.com)"</div>
+          <!-- Scheduling -->
+          <div class="welc-item">"schedule daily sales report at 9am"</div>
+          <div class="welc-item">"list all my scheduled tasks"</div>
+          <div class="welc-item">"delete task #5"</div>
         </div>
 
         <a href="{DOCUMENTATION_URL}" target="_blank" class="welc-link">📖 Full Documentation</a>
@@ -131,6 +183,30 @@ def generate_welcome_message() -> str:
     </div>
     """
 
+
+# ---------- Background worker status ----------
+def show_status_bar():
+    """Show background worker status"""
+    worker_status = st.session_state.get('worker_status', 'inactive')
+    chat_status = st.session_state.get('chat_history_loaded', False)
+    
+    if worker_status == 'active':
+        status_class = 'status-active'
+        status_text = 'Background Worker: Active'
+    elif worker_status == 'warning':
+        status_class = 'status-warning' 
+        status_text = 'Background Worker: Warning'
+    else:
+        status_class = 'status-inactive'
+        status_text = 'Background Worker: Inactive'
+    
+    st.markdown(f"""
+    <div class="status-bar">
+        <div class="status-dot {status_class}"></div>
+        <span>{status_text}</span>
+        {' | Chat History: Loaded' if chat_status else ''}
+    </div>
+    """, unsafe_allow_html=True)
 
 
 # ---------- Helpers ----------
@@ -281,7 +357,7 @@ def render_message(msg: Dict[str, Any]):
                 render_scheduler_response(sched_obj)
                 return  # selesai, jangan render bubble biasa
             
-            # 🔍 detect & remove markdown link ke PDF
+            # 🔗 detect & remove markdown link ke PDF
             pdf_match = re.search(r"\(([^)]+\.pdf)\)", content)
             if pdf_match:
                 pdf_path = pdf_match.group(1)
@@ -344,7 +420,7 @@ def simulate_agent_thinking(query: str, agent) -> Generator[Dict[str, Any], None
         yield {
             "type": "step", 
             "content": "Memproses hasil data...", 
-            "icon": "🔄",
+            "icon": "📊",
             "status": "processing"
         }
         time.sleep(0.5)
@@ -382,21 +458,115 @@ def initialize_agent():
         st.error(f"Init error: {e}")
         return None
 
+def initialize_background_services_cached():
+    """Initialize background services with caching"""
+    if 'background_services' not in st.session_state:
+        try:
+            chat_manager, worker = initialize_background_services(st.session_state.agent)
+            st.session_state.background_services = {
+                'chat_manager': chat_manager,
+                'worker': worker
+            }
+            st.session_state.worker_status = 'active' if worker else 'inactive'
+            logger.info("Background services initialized successfully")
+        except Exception as e:
+            logger.error(f"Failed to initialize background services: {e}")
+            st.session_state.background_services = {'chat_manager': None, 'worker': None}
+            st.session_state.worker_status = 'warning'
+    
+    return (
+        st.session_state.background_services.get('chat_manager'),
+        st.session_state.background_services.get('worker')
+    )
+
+def load_chat_history_cached():
+    """Load chat history for current IP with caching"""
+    chat_manager, _ = initialize_background_services_cached()
+    
+    if not chat_manager:
+        return []
+    
+    client_ip = get_client_ip(None)  # Will return localhost for development
+    
+    # Only load once per session
+    if 'chat_history_loaded' not in st.session_state:
+        try:
+            history = load_chat_history(chat_manager, client_ip)
+            # Convert to streamlit message format
+            converted_messages = []
+            
+            for msg in history:
+                # Skip system messages and welcome if reloading
+                if msg['role'] in ['welcome']:
+                    continue
+                    
+                converted_msg = {
+                    "role": msg['role'],
+                    "content": msg['content']
+                }
+                
+                # Add metadata if available
+                if 'metadata' in msg:
+                    converted_msg.update(msg['metadata'])
+                
+                converted_messages.append(converted_msg)
+            
+            st.session_state.loaded_history = converted_messages
+            st.session_state.chat_history_loaded = True
+            
+            if converted_messages:
+                logger.info(f"Loaded {len(converted_messages)} messages from chat history")
+            
+        except Exception as e:
+            logger.error(f"Failed to load chat history: {e}")
+            st.session_state.loaded_history = []
+            st.session_state.chat_history_loaded = False
+    
+    return st.session_state.get('loaded_history', [])
+
+def save_message_to_history(role: str, content: str, message_type: str = "text"):
+    """Save message to chat history"""
+    chat_manager, _ = initialize_background_services_cached()
+    
+    if chat_manager:
+        try:
+            client_ip = get_client_ip(None)
+            save_chat_message(chat_manager, client_ip, role, content, message_type)
+        except Exception as e:
+            logger.error(f"Failed to save message to history: {e}")
+
 # ---------- App ----------
 st.markdown("<h2 class='header'>🤖 Multi‑DB SQL Agent</h2>", unsafe_allow_html=True)
 
+# Show status bar
+show_status_bar()
+
+# Initialize agent
 if "agent" not in st.session_state:
     with st.spinner("Initializing agent..."):
         st.session_state.agent = initialize_agent()
 
+# Initialize background services
+chat_manager, worker = initialize_background_services_cached()
+
+# Initialize messages with history
 if "messages" not in st.session_state:
     st.session_state.messages = []
-    # Add welcome message on first visit
+    
+    # Add welcome message first
     welcome_msg = {
         "role": "welcome", 
         "content": generate_welcome_message()
     }
     st.session_state.messages.append(welcome_msg)
+    
+    # Load chat history after welcome message
+    loaded_messages = load_chat_history_cached()
+    
+    if loaded_messages:
+        # Show history loaded indicator
+        st.markdown(f"<div class='history-loaded'>📚 Loaded {len(loaded_messages)} messages from previous sessions</div>", unsafe_allow_html=True)
+        st.session_state.messages.extend(loaded_messages)
 
 if "is_thinking" not in st.session_state:
     st.session_state.is_thinking = False
@@ -418,7 +588,7 @@ with st.container():
             "Type a message", 
             key="chat_input", 
             label_visibility="collapsed",
-            placeholder="Tanyakan data weather/sales/disaster…",
+            placeholder="Tanyakan data weather/sales/disaster atau jadwalkan task...",
             disabled=st.session_state.is_thinking
         )
     with c2:
@@ -428,7 +598,12 @@ with st.container():
 # Actions with streaming
 if send and prompt and not st.session_state.is_thinking:
     # Add user message
-    st.session_state.messages.append({"role": "user", "content": prompt})
+    user_msg = {"role": "user", "content": prompt}
+    st.session_state.messages.append(user_msg)
+    
+    # Save to chat history
+    save_message_to_history("user", prompt, "text")
+    
     st.session_state.is_thinking = True
     
     # Create placeholder for streaming updates
@@ -450,13 +625,24 @@ if send and prompt and not st.session_state.is_thinking:
                 thinking_placeholder.empty()
                 
                 # Add final result
-                st.session_state.messages.append({"role": "assistant", "content": step["content"]})
+                assistant_msg = {"role": "assistant", "content": step["content"]}
+                st.session_state.messages.append(assistant_msg)
+                
+                # Save to chat history
+                message_type = "visualization" if extract_viz_json_blob(step["content"]) else "text"
+                save_message_to_history("assistant", step["content"], message_type)
+                
                 st.session_state.is_thinking = False
                 break
                 
     except Exception as e:
         thinking_placeholder.empty()
-        st.session_state.messages.append({"role": "assistant", "content": f"❌ {e}"})
+        error_msg = {"role": "assistant", "content": f"❌ {e}"}
+        st.session_state.messages.append(error_msg)
+        
+        # Save error to history
+        save_message_to_history("assistant", f"❌ {e}", "error")
+        
         st.session_state.is_thinking = False
     
     # Rerun to show updated messages
@@ -470,3 +656,53 @@ if st.session_state.is_thinking:
         Agent sedang berpikir...
     </div>
     """, unsafe_allow_html=True)
+
+# Cleanup on app termination
+def cleanup_on_exit():
+    """Cleanup function to run on app exit"""
+    if 'background_services' in st.session_state:
+        worker = st.session_state.background_services.get('worker')
+        cleanup_background_services(worker)
+
+# Register cleanup function
+atexit.register(cleanup_on_exit)
+
+# Optional: Add sidebar with background task info
+with st.sidebar:
+    st.markdown("### 🔧 System Status")
+    
+    if st.button("🔄 Refresh Status", help="Refresh background worker status"):
+        # Force refresh background services
+        if 'background_services' in st.session_state:
+            del st.session_state.background_services
+        st.rerun()
+    
+    # Show worker status
+    worker_status = st.session_state.get('worker_status', 'inactive')
+    if worker_status == 'active':
+        st.success("Background Worker: Active ✅")
+    elif worker_status == 'warning':
+        st.warning("Background Worker: Warning ⚠️")
+    else:
+        st.error("Background Worker: Inactive ❌")
+    
+    # Show chat history status
+    chat_loaded = st.session_state.get('chat_history_loaded', False)
+    if chat_loaded:
+        history_count = len(st.session_state.get('loaded_history', []))
+        st.info(f"Chat History: {history_count} messages loaded 📚")
+    else:
+        st.info("Chat History: No previous messages 📝")
+    
+    # Quick actions
+    st.markdown("### ⚡ Quick Actions")
+    
+    if st.button("🧹 Clear Chat History", help="Clear current chat session"):
+        if st.button("⚠️ Confirm Clear", help="This will clear your current chat"):
+            st.session_state.messages = []
+            if 'loaded_history' in st.session_state:
+                del st.session_state.loaded_history
+            if 'chat_history_loaded' in st.session_state:
+                del st.session_state.chat_history_loaded
+            st.success("Chat history cleared!")
+            st.rerun()
